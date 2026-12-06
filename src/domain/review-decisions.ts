@@ -43,19 +43,43 @@ export function applySuggestionDecision(
   };
 }
 
+export type ReviewItems = Pick<ReviewOutput, "errors" | "warnings" | "suggestions">;
+
 export function deriveCurrentReview(
   review: ReviewOutput,
   transactions: Transaction[],
   profile: BusinessProfile
 ): ReviewOutput {
+  return withCurrentSummary(review, syncReviewItems(review, transactions), transactions, profile);
+}
+
+/**
+ * The review's flags, re-checked against the current transactions. Depends
+ * only on the review and the transactions — not the profile — so the UI can
+ * keep the flag list untouched while company details are being typed.
+ * Flags whose facts and status didn't change keep their identity.
+ */
+export function syncReviewItems(review: ReviewItems, transactions: Transaction[]): ReviewItems {
   const transactionById = new Map<string, Transaction>();
   for (const transaction of transactions) {
     transactionById.set(transaction.id, transaction);
   }
 
-  const errors = review.errors.map((item) => syncReviewItemWithTransactions(item, transactionById));
-  const warnings = review.warnings.map((item) => syncReviewItemWithTransactions(item, transactionById));
-  const suggestions = review.suggestions.map((item) => syncReviewItemWithTransactions(item, transactionById));
+  return {
+    errors: review.errors.map((item) => syncReviewItemWithTransactions(item, transactionById)),
+    warnings: review.warnings.map((item) => syncReviewItemWithTransactions(item, transactionById)),
+    suggestions: review.suggestions.map((item) => syncReviewItemWithTransactions(item, transactionById))
+  };
+}
+
+/** Combines already-synced flags with a summary computed from current data. */
+export function withCurrentSummary(
+  review: ReviewOutput,
+  items: ReviewItems,
+  transactions: Transaction[],
+  profile: BusinessProfile
+): ReviewOutput {
+  const { errors, warnings, suggestions } = items;
   const summary = summarizeTaxPack(transactions, profile, [...errors, ...warnings, ...suggestions]);
 
   return {

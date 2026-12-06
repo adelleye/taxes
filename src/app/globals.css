@@ -360,6 +360,16 @@ svg.lucide {
   box-shadow: 0 0 0 3px var(--warn-wash);
 }
 
+.saved-error {
+  border-color: var(--flag);
+  color: var(--flag);
+}
+
+.saved-error .saved-dot {
+  background: var(--flag);
+  box-shadow: 0 0 0 3px var(--flag-wash);
+}
+
 .saved-idle .saved-dot {
   background: var(--ink-ghost);
   box-shadow: 0 0 0 3px var(--fill-2);
@@ -1142,6 +1152,11 @@ tbody tr.focused td {
   box-shadow: var(--shadow);
   scroll-margin-top: 24px;
   transition: box-shadow 0.35s var(--ease), transform 0.35s var(--ease);
+  /* A big statement can raise 1,000+ flags. Off-screen cards skip layout and
+     paint until scrolled near; "auto" remembers each card's real height
+     once seen, and 424px (the usual card) keeps the scrollbar honest before. */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 424px;
 }
 
 .flag::before {

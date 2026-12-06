@@ -10,9 +10,9 @@ import {
   TriangleAlert,
   type LucideIcon
 } from "lucide-react";
-import { useId, useMemo, useState } from "react";
+import { memo, useId, useMemo, useState } from "react";
+import type { ReviewItems } from "@/domain/review-decisions";
 import type {
-  ReviewOutput,
   ReviewSeverity,
   TaxSuggestion,
   Transaction,
@@ -46,13 +46,16 @@ const SEVERITY_META: Record<
 };
 
 interface ReviewResultsProps {
-  review: ReviewOutput;
+  review: ReviewItems;
   transactions?: Transaction[];
   onFocusTransaction?: (transactionId: string, suggestionId: string) => void;
   onDecisionChange?: (suggestionId: string, userDecision: UserDecision) => void;
 }
 
-export function ReviewResults({
+// Memoized: with a large statement there can be over a thousand cards, and
+// re-rendering them on every unrelated keystroke is what made typing lag.
+// Callers must pass stable callbacks for this to hold.
+export const ReviewResults = memo(function ReviewResults({
   review,
   transactions = [],
   onFocusTransaction,
@@ -145,7 +148,7 @@ export function ReviewResults({
       )}
     </div>
   );
-}
+});
 
 function SuggestionGroup({
   severity,
@@ -172,7 +175,7 @@ function SuggestionGroup({
         <SuggestionRow
           key={item.id}
           item={item}
-          transactionById={transactionById}
+          sourceTransaction={findSourceTransaction(item, transactionById)}
           onFocusTransaction={onFocusTransaction}
           onDecisionChange={onDecisionChange}
         />
@@ -181,20 +184,22 @@ function SuggestionGroup({
   );
 }
 
-function SuggestionRow({
+// Receives its resolved transaction rather than the lookup map: the map is
+// rebuilt on every edit, while an untouched transaction keeps its identity —
+// so editing one row re-renders only the cards that point at it.
+const SuggestionRow = memo(function SuggestionRow({
   item,
-  transactionById,
+  sourceTransaction,
   onFocusTransaction,
   onDecisionChange
 }: {
   item: TaxSuggestion;
-  transactionById: ReadonlyMap<string, Transaction>;
+  sourceTransaction: Transaction | undefined;
   onFocusTransaction?: (transactionId: string, suggestionId: string) => void;
   onDecisionChange?: (suggestionId: string, userDecision: UserDecision) => void;
 }) {
   const meta = SEVERITY_META[item.severity];
   const BadgeIcon = meta.icon;
-  const sourceTransaction = findSourceTransaction(item, transactionById);
   const amount = sourceTransaction
     ? sourceTransaction.credit > 0
       ? sourceTransaction.credit
@@ -284,7 +289,7 @@ function SuggestionRow({
       <WhyFlagged item={item} />
     </article>
   );
-}
+});
 
 function WhyFlagged({ item }: { item: TaxSuggestion }) {
   const [open, setOpen] = useState(false);

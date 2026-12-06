@@ -1,7 +1,7 @@
 "use client";
 
 import { ChevronLeft, ChevronRight, Search, X } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { StatementImportActions } from "@/components/StatementImportActions";
 import { StatementManager } from "@/components/StatementManager";
 import { InfoHint } from "@/components/ui/InfoHint";
@@ -50,7 +50,9 @@ interface TransactionReviewTableProps {
   isLoading?: boolean;
 }
 
-export function TransactionReviewTable({
+// Memoized so typing in the company form or flag decisions don't re-render
+// the table. Callers must pass stable callbacks for this to hold.
+export const TransactionReviewTable = memo(function TransactionReviewTable({
   transactions,
   focusRequest,
   searchQuery,
@@ -416,7 +418,7 @@ export function TransactionReviewTable({
       </p>
     </>
   );
-}
+});
 
 type RowSeverity = "err" | "warn" | null;
 

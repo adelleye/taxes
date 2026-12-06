@@ -3,7 +3,7 @@
 import clsx from "clsx";
 import { RefreshCw, TriangleAlert } from "lucide-react";
 import { type ChangeEvent, useEffect, useMemo, useRef, useState } from "react";
-import { AppShell } from "@/components/AppShell";
+import { AppShell, type SaveIndicatorState } from "@/components/AppShell";
 import { Button } from "@/components/Button";
 import { Card } from "@/components/Card";
 import { CaseSetupPanel } from "@/components/CaseSetupPanel";
@@ -28,7 +28,7 @@ import {
   type ColumnMapping,
   type ImportPreview
 } from "@/domain/import/csv";
-import { applySuggestionDecision, deriveCurrentReview } from "@/domain/review-decisions";
+import { applySuggestionDecision, syncReviewItems, withCurrentSummary } from "@/domain/review-decisions";
 import {
   deriveCaseStatus,
   markReviewStale,
@@ -45,13 +45,9 @@ import { findSimilarUnreviewedTransactionIds } from "@/domain/classification/cat
 import { estimateProjectedTaxPosition } from "@/domain/summary/tax-position";
 import { isMissingMaterialEvidence, looksLikeWhtCredit } from "@/domain/transaction-flags";
 import type { BusinessProfile, ReviewOutput, TaxCase, Transaction, UserDecision } from "@/domain/types";
-import {
-  clearWorkspace,
-  loadSavedColumnMappings,
-  loadWorkspace,
-  saveColumnMapping,
-  saveWorkspace
-} from "@/lib/workspace-storage";
+import { useStableCallback } from "@/lib/use-stable-callback";
+import { useWorkspacePersistence, type PersistenceState } from "@/lib/use-workspace-persistence";
+import { loadSavedColumnMappings, saveColumnMapping, type SavedWorkspace } from "@/lib/workspace-storage";
 
 interface Notice {
   kind: "error" | "info";
@@ -154,14 +150,37 @@ export function WorkbenchClient() {
         : null,
     [taxCase, profile, reviewState, transactions.length]
   );
+  // What storage should hold. Clearing or removing the last statement maps to
+  // null, which wipes the saved copy, so a refresh never resurrects removed data.
+  const workspaceSnapshot = useMemo<SavedWorkspace | null>(
+    () =>
+      currentCase && transactions.length > 0
+        ? { taxCase: currentCase, transactions, reviewState }
+        : null,
+    [currentCase, transactions, reviewState]
+  );
+  // Restore the last saved workspace so a refresh doesn't drop the user's work.
+  const persistence = useWorkspacePersistence(workspaceSnapshot, (saved) => {
+    setTaxCase(saved.taxCase);
+    setProfile(saved.taxCase.businessProfile);
+    setTransactions(saved.transactions);
+    setReviewState(saved.reviewState);
+  });
 
   const projectedPosition = useMemo(
     () => estimateProjectedTaxPosition(transactions, profile),
     [transactions, profile]
   );
+  // Flags depend on the review and transactions only; the summary also
+  // depends on the profile. Kept apart so typing company details doesn't
+  // hand the flag list a new value (and re-render every card).
+  const reviewItems = useMemo(
+    () => (review ? syncReviewItems(review, transactions) : null),
+    [review, transactions]
+  );
   const currentReview = useMemo(
-    () => (review ? deriveCurrentReview(review, transactions, profile) : null),
-    [review, transactions, profile]
+    () => (review && reviewItems ? withCurrentSummary(review, reviewItems, transactions, profile) : null),
+    [review, reviewItems, transactions, profile]
   );
   const { blockingCount, warningCount } = useMemo(() => {
     let blocking = 0;
@@ -202,12 +221,11 @@ export function WorkbenchClient() {
   );
   const activeSectionIndex = WORKBENCH_SECTIONS.findIndex((section) => section.id === activeSection);
   const railProgress = ((activeSectionIndex + 1) / WORKBENCH_SECTIONS.length) * 100;
-  const saveState =
-    importState.kind === "failed" || (importState.kind === "needs_mapping" && importState.error)
-      ? ({ label: "Couldn’t import — nothing changed", tone: "pending" } as const)
-      : currentCase && transactions.length > 0
-        ? ({ label: "All changes saved", tone: "saved" } as const)
-        : ({ label: "No case loaded", tone: "idle" } as const);
+  const saveState = describeSaveState(
+    persistence,
+    workspaceSnapshot !== null,
+    importState.kind === "failed" || (importState.kind === "needs_mapping" && Boolean(importState.error))
+  );
   const pendingImportPreview = useMemo(
     () => (pendingImport ? previewBankStatementCsv(pendingImport.csvText, [], pendingImport.mapping) : null),
     [pendingImport]
@@ -285,35 +303,8 @@ export function WorkbenchClient() {
 
   useEffect(() => clearToastTimers, []);
 
-  // Rehydrate the last saved workspace so a refresh doesn't drop the user's work.
-  // This must run in an effect: localStorage is unavailable during SSR, and a lazy
-  // initializer would desync server/client HTML. The mount-time setState is intentional.
-  useEffect(() => {
-    const saved = loadWorkspace();
-    if (!saved) {
-      return;
-    }
 
-    /* eslint-disable react-hooks/set-state-in-effect */
-    setTaxCase(saved.taxCase);
-    setProfile(saved.taxCase.businessProfile);
-    setTransactions(saved.transactions);
-    setReviewState(saved.reviewState);
-    /* eslint-enable react-hooks/set-state-in-effect */
-  }, []);
-
-  // Mirror state into storage. Clearing or removing the last statement wipes the
-  // saved copy too, so a refresh never resurrects data the user just removed.
-  // (loadWorkspace above runs first on mount, so it captures saved data before this.)
-  useEffect(() => {
-    if (currentCase && transactions.length > 0) {
-      saveWorkspace({ taxCase: currentCase, transactions, reviewState });
-    } else {
-      clearWorkspace();
-    }
-  }, [currentCase, transactions, reviewState]);
-
-  const openCsvUpload = () => {
+  const openCsvUpload = useStableCallback(() => {
     if (!isProfileComplete) {
       setActiveSection("company");
       document.getElementById("company")?.scrollIntoView({ block: "start" });
@@ -321,7 +312,7 @@ export function WorkbenchClient() {
     }
 
     csvInputRef.current?.click();
-  };
+  });
 
   const handleCsvUpload = async (event: ChangeEvent<HTMLInputElement>) => {
     const input = event.currentTarget;
@@ -431,13 +422,13 @@ export function WorkbenchClient() {
     setImportState(IMPORT_IDLE);
   };
 
-  const removeStatement = (importId: string) => {
+  const removeStatement = useStableCallback((importId: string) => {
     setTransactions((current) => current.filter((transaction) => transaction.importId !== importId));
     setReviewState(REVIEW_NOT_RUN);
     setReviewNavigation(NAVIGATION_IDLE);
-  };
+  });
 
-  const clearAll = () => {
+  const clearAll = useStableCallback(() => {
     if (!window.confirm("Remove all imported statements and start over? This can’t be undone.")) {
       return;
     }
@@ -450,7 +441,7 @@ export function WorkbenchClient() {
     setReviewNavigation(NAVIGATION_IDLE);
     setTransactionSearch("");
     setImportState(IMPORT_IDLE);
-  };
+  });
 
   // Restores the rows a category change fanned out to. Rows the user touched
   // after the fan-out keep their manual decision — undo never outranks a human.
@@ -469,7 +460,7 @@ export function WorkbenchClient() {
     );
   };
 
-  const updateTransaction = (transactionId: string, patch: Partial<Transaction>) => {
+  const updateTransaction = useStableCallback((transactionId: string, patch: Partial<Transaction>) => {
     const edited = transactions.find((transaction) => transaction.id === transactionId);
     if (!edited) {
       return;
@@ -520,7 +511,7 @@ export function WorkbenchClient() {
           : NAVIGATION_IDLE
       );
     }
-  };
+  });
 
   // The return scroll must run AFTER the commit that removed the fixed
   // flag's card — a timeout scheduled in the handler can fire first and
@@ -576,13 +567,13 @@ export function WorkbenchClient() {
     }
   };
 
-  const updateDecision = (suggestionId: string, userDecision: UserDecision) => {
+  const updateDecision = useStableCallback((suggestionId: string, userDecision: UserDecision) => {
     setReviewState((current) =>
       updateReviewOutput(current, (output) => applySuggestionDecision(output, suggestionId, userDecision))
     );
-  };
+  });
 
-  const focusTransaction = (transactionId: string, suggestionId: string) => {
+  const focusTransaction = useStableCallback((transactionId: string, suggestionId: string) => {
     focusRequestIdRef.current += 1;
     setFocusRequest({ transactionId, requestId: focusRequestIdRef.current });
     setReviewNavigation({
@@ -595,7 +586,7 @@ export function WorkbenchClient() {
     window.setTimeout(() => {
       document.getElementById("transactions")?.scrollIntoView({ block: "start" });
     }, 0);
-  };
+  });
 
   const scrollToExport = () => {
     document.getElementById("export")?.scrollIntoView({ block: "start" });
@@ -743,7 +734,7 @@ export function WorkbenchClient() {
           </div>
         ) : null}
 
-        {currentReview ? (
+        {reviewItems ? (
           <ErrorBoundary
             fallback={
               <div className="empty-state">
@@ -755,7 +746,7 @@ export function WorkbenchClient() {
             }
           >
             <ReviewResults
-              review={currentReview}
+              review={reviewItems}
               transactions={transactions}
               onFocusTransaction={focusTransaction}
               onDecisionChange={updateDecision}
@@ -858,6 +849,34 @@ export function WorkbenchClient() {
       </section>
     </AppShell>
   );
+}
+
+function describeSaveState(
+  persistence: PersistenceState,
+  hasWorkspace: boolean,
+  importFailed: boolean
+): SaveIndicatorState {
+  if (persistence.kind === "hydrating") {
+    return { label: "Loading saved work…", tone: "idle" };
+  }
+
+  // A failed save outranks everything: it is the one state where closing
+  // the tab loses work.
+  if (persistence.save === "failed") {
+    return { label: "Couldn’t save — keep this tab open", tone: "error" };
+  }
+
+  if (importFailed) {
+    return { label: "Couldn’t import — nothing changed", tone: "pending" };
+  }
+
+  if (!hasWorkspace) {
+    return { label: "No case loaded", tone: "idle" };
+  }
+
+  return persistence.save === "saving"
+    ? { label: "Saving…", tone: "pending" }
+    : { label: "All changes saved", tone: "saved" };
 }
 
 function noticeForImport(state: ImportState): Notice | null {

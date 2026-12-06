@@ -1,15 +1,15 @@
 import clsx from "clsx";
 import type { ReactNode } from "react";
 
-interface SaveState {
+export interface SaveIndicatorState {
   label: string;
-  tone: "saved" | "pending" | "idle";
+  tone: "saved" | "pending" | "idle" | "error";
 }
 
 interface AppShellProps {
   /** Left column content: brand, section nav, progress, tax card, pack checks. */
   sidebar: ReactNode;
-  saveState?: SaveState;
+  saveState?: SaveIndicatorState;
   children: ReactNode;
 }
 
@@ -22,7 +22,10 @@ export function AppShell({ sidebar, saveState, children }: AppShellProps) {
       <main className="main">
         <div className="topbar">
           {saveState ? (
-            <span className={clsx("saved", `saved-${saveState.tone}`)}>
+            <span
+              className={clsx("saved", `saved-${saveState.tone}`)}
+              role={saveState.tone === "error" ? "alert" : "status"}
+            >
               <span className="saved-dot" />
               {saveState.label}
             </span>
