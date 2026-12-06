@@ -2,6 +2,7 @@ import { Download, RefreshCw } from "lucide-react";
 import type { ReactNode } from "react";
 import { Button } from "@/components/Button";
 import { StatementImportActions } from "@/components/StatementImportActions";
+import type { ReviewState } from "@/domain/review-state";
 
 interface CommandSpineProps {
   transactionCount: number;
@@ -11,10 +12,9 @@ interface CommandSpineProps {
   isLoading?: boolean;
   isReviewing?: boolean;
   isProfileComplete: boolean;
-  hasPendingChanges?: boolean;
+  reviewStatus: ReviewState["kind"];
   canReview: boolean;
   canExport: boolean;
-  hasReview?: boolean;
   onUploadCsv: () => void;
   onReview: () => void;
   onExport: () => void;
@@ -40,10 +40,9 @@ export function CommandSpine({
   isLoading = false,
   isReviewing = false,
   isProfileComplete,
-  hasPendingChanges = false,
+  reviewStatus,
   canReview,
   canExport,
-  hasReview = false,
   onUploadCsv,
   onReview,
   onExport
@@ -77,7 +76,7 @@ export function CommandSpine({
       disabled: false,
       actionKind: "upload"
     };
-  } else if (!hasReview) {
+  } else if (reviewStatus === "not_run") {
     hero = {
       title: "Review your transactions",
       copy:
@@ -90,7 +89,7 @@ export function CommandSpine({
       action: onReview,
       actionKind: "button"
     };
-  } else if (hasPendingChanges) {
+  } else if (reviewStatus === "stale") {
     hero = {
       title: "Re-run review before download",
       copy:

@@ -3,7 +3,8 @@
 import { z } from "zod";
 import type { SavedColumnMapping } from "@/domain/import/csv";
 import { ReviewOutputSchema, TaxCaseSchema, TransactionSchema } from "@/domain/schemas";
-import type { ReviewOutput, TaxCase, Transaction } from "@/domain/types";
+import { reviewOutputOf, reviewStateFromSaved, type ReviewState } from "@/domain/review-state";
+import type { TaxCase, Transaction } from "@/domain/types";
 
 // v2: NTA 2025 model (fixedAssetsUnder250m, Development Levy fields). Old
 // saved workspaces hold estimates from the pre-levy model — re-importing is
@@ -14,17 +15,27 @@ const COLUMN_MAPPINGS_KEY = "nigeria-tax-workbench-column-mappings";
 const SavedWorkspaceSchema = z.object({
   taxCase: TaxCaseSchema,
   transactions: z.array(TransactionSchema).min(1),
-  review: ReviewOutputSchema.nullable()
+  review: ReviewOutputSchema.nullable(),
+  // Absent in saves written before staleness was persisted. Those can't say
+  // whether edits followed the last run, so a saved review loads as stale —
+  // one extra re-run beats exporting results that no longer match the data.
+  reviewStale: z.boolean().optional()
 });
 
 export interface SavedWorkspace {
   taxCase: TaxCase;
   transactions: Transaction[];
-  review: ReviewOutput | null;
+  reviewState: ReviewState;
 }
 
-export function saveWorkspace(workspace: SavedWorkspace) {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(SavedWorkspaceSchema.parse(workspace)));
+export function saveWorkspace({ taxCase, transactions, reviewState }: SavedWorkspace) {
+  const stored = SavedWorkspaceSchema.parse({
+    taxCase,
+    transactions,
+    review: reviewOutputOf(reviewState),
+    reviewStale: reviewState.kind === "stale"
+  });
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(stored));
 }
 
 export function loadWorkspace(): SavedWorkspace | null {
@@ -34,7 +45,16 @@ export function loadWorkspace(): SavedWorkspace | null {
   }
 
   const parsed = SavedWorkspaceSchema.safeParse(JSON.parse(raw));
-  return parsed.success ? parsed.data : null;
+  if (!parsed.success) {
+    return null;
+  }
+
+  const { taxCase, transactions, review, reviewStale } = parsed.data;
+  return {
+    taxCase,
+    transactions,
+    reviewState: reviewStateFromSaved(review, reviewStale ?? true)
+  };
 }
 
 export function clearWorkspace() {

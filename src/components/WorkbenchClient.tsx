@@ -17,7 +17,7 @@ import {
   type PendingStatementImport
 } from "@/components/MappingPreviewCard";
 import { ReviewResults } from "@/components/ReviewResults";
-import { TransactionReviewTable } from "@/components/TransactionReviewTable";
+import { TransactionReviewTable, type TransactionFocusRequest } from "@/components/TransactionReviewTable";
 import { WorkbenchSidebar } from "@/components/WorkbenchSidebar";
 import { createCase, EMPTY_PROFILE, isBusinessProfileReady } from "@/domain/case";
 import { classifyTransactions } from "@/domain/classification/rule-based-classifier";
@@ -29,19 +29,22 @@ import {
   type ImportPreview
 } from "@/domain/import/csv";
 import { applySuggestionDecision, deriveCurrentReview } from "@/domain/review-decisions";
+import {
+  deriveCaseStatus,
+  markReviewStale,
+  REVIEW_NOT_RUN,
+  reviewCompleted,
+  reviewOutputOf,
+  updateReviewOutput,
+  type ReviewState
+} from "@/domain/review-state";
 import { runReviewEngine } from "@/domain/rules/rule-engine";
 import { loadStaticTaxRules } from "@/domain/rules/rule-store";
 import { TaxCaseSchema, TransactionSchema } from "@/domain/schemas";
 import { findSimilarUnreviewedTransactionIds } from "@/domain/classification/category-propagation";
 import { estimateProjectedTaxPosition } from "@/domain/summary/tax-position";
 import { isMissingMaterialEvidence, looksLikeWhtCredit } from "@/domain/transaction-flags";
-import type {
-  BusinessProfile,
-  ReviewOutput,
-  TaxCase,
-  Transaction,
-  UserDecision
-} from "@/domain/types";
+import type { BusinessProfile, ReviewOutput, TaxCase, Transaction, UserDecision } from "@/domain/types";
 import {
   clearWorkspace,
   loadSavedColumnMappings,
@@ -54,6 +57,30 @@ interface Notice {
   kind: "error" | "info";
   text: string;
 }
+
+// One statement upload, start to finish. Replaces isLoading + pendingImport +
+// a shared notice, whose combinations let an unrelated error (a failed review)
+// read as "Couldn't import", and left a mapping card behind after "start over".
+type ImportState =
+  | { kind: "idle" }
+  | { kind: "reading" }
+  | { kind: "needs_mapping"; pending: PendingStatementImport; hint: string; error?: string }
+  | { kind: "imported"; summary: string }
+  | { kind: "failed"; message: string };
+
+const IMPORT_IDLE: ImportState = { kind: "idle" };
+
+// "Open transaction" → edit that row → scroll back to the flag. One value
+// instead of two nullable states (jump, pending return) that had to be kept
+// mutually exclusive by hand.
+type ReviewNavigation =
+  | { kind: "idle" }
+  // flagIds snapshots the card order at jump time so "nearest surviving
+  // flag" still means something after fixed cards disappear.
+  | { kind: "at_transaction"; transactionId: string; suggestionId: string; flagIds: string[] }
+  | { kind: "returning"; suggestionId: string; flagIds: string[] };
+
+const NAVIGATION_IDLE: ReviewNavigation = { kind: "idle" };
 
 // Transient confirmations (propagation, undo) render as a fixed toast, not an
 // inline banner: a banner above the table shifts every row down at the exact
@@ -92,34 +119,41 @@ const WARNING_CATEGORIES = new Set<Transaction["category"]>(["capital_asset", "p
 export function WorkbenchClient() {
   const csvInputRef = useRef<HTMLInputElement>(null);
   const [profile, setProfile] = useState<BusinessProfile>(EMPTY_PROFILE);
+  // The case's identity only. Its businessProfile and status are derived
+  // below (currentCase) — stored copies drifted from the live profile and
+  // review, and the stale profile copy is what got persisted.
   const [taxCase, setTaxCase] = useState<TaxCase | null>(null);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
-  const [review, setReview] = useState<ReviewOutput | null>(null);
-  const [isReviewStale, setIsReviewStale] = useState(false);
-  const [focusedTransactionId, setFocusedTransactionId] = useState<string | null>(null);
-  // Set when "Open transaction" jumps to the table; editing that row scrolls
-  // back to the flag it came from — or, since fixing a flag removes its card,
-  // to the nearest flag that survived. flagIds snapshots the card order at
-  // jump time so "nearest" still means something after cards disappear.
-  const [reviewJump, setReviewJump] = useState<{
-    transactionId: string;
-    suggestionId: string;
-    flagIds: string[];
-  } | null>(null);
-  const [pendingReviewReturn, setPendingReviewReturn] = useState<{
-    suggestionId: string;
-    flagIds: string[];
-  } | null>(null);
+  const [reviewState, setReviewState] = useState<ReviewState>(REVIEW_NOT_RUN);
+  const [reviewError, setReviewError] = useState<string | null>(null);
+  const [focusRequest, setFocusRequest] = useState<TransactionFocusRequest | null>(null);
+  const focusRequestIdRef = useRef(0);
+  const [reviewNavigation, setReviewNavigation] = useState<ReviewNavigation>(NAVIGATION_IDLE);
   const [transactionSearch, setTransactionSearch] = useState("");
-  const [isLoading, setIsLoading] = useState(false);
+  const [importState, setImportState] = useState<ImportState>(IMPORT_IDLE);
   const [isReviewing, setIsReviewing] = useState(false);
   const [activeSection, setActiveSection] = useState<WorkbenchSectionId>("company");
-  const [notice, setNotice] = useState<Notice | null>(null);
   const [toast, setToast] = useState<Toast | null>(null);
   const toastIdRef = useRef(0);
   const toastTimersRef = useRef<{ dismiss?: number; remove?: number }>({});
-  const [pendingImport, setPendingImport] = useState<PendingStatementImport | null>(null);
   const isProfileComplete = isBusinessProfileReady(profile);
+  const review = reviewOutputOf(reviewState);
+  const isReviewStale = reviewState.kind === "stale";
+  const isLoading = importState.kind === "reading";
+  const pendingImport = importState.kind === "needs_mapping" ? importState.pending : null;
+  const notice = noticeForImport(importState);
+
+  const currentCase = useMemo(
+    () =>
+      taxCase
+        ? {
+            ...taxCase,
+            businessProfile: profile,
+            status: deriveCaseStatus(reviewState, transactions.length)
+          }
+        : null,
+    [taxCase, profile, reviewState, transactions.length]
+  );
 
   const projectedPosition = useMemo(
     () => estimateProjectedTaxPosition(transactions, profile),
@@ -160,18 +194,18 @@ export function WorkbenchClient() {
   const missingEvidenceCount = blockingCount;
   const canExport = Boolean(
     isProfileComplete &&
-      taxCase &&
+      currentCase &&
       currentReview &&
-      !isReviewStale &&
+      reviewState.kind === "current" &&
       activeBlockingCount === 0 &&
       missingEvidenceCount === 0
   );
   const activeSectionIndex = WORKBENCH_SECTIONS.findIndex((section) => section.id === activeSection);
   const railProgress = ((activeSectionIndex + 1) / WORKBENCH_SECTIONS.length) * 100;
   const saveState =
-    notice?.kind === "error"
+    importState.kind === "failed" || (importState.kind === "needs_mapping" && importState.error)
       ? ({ label: "Couldn’t import — nothing changed", tone: "pending" } as const)
-      : taxCase && transactions.length > 0
+      : currentCase && transactions.length > 0
         ? ({ label: "All changes saved", tone: "saved" } as const)
         : ({ label: "No case loaded", tone: "idle" } as const);
   const pendingImportPreview = useMemo(
@@ -264,7 +298,7 @@ export function WorkbenchClient() {
     setTaxCase(saved.taxCase);
     setProfile(saved.taxCase.businessProfile);
     setTransactions(saved.transactions);
-    setReview(saved.review);
+    setReviewState(saved.reviewState);
     /* eslint-enable react-hooks/set-state-in-effect */
   }, []);
 
@@ -272,12 +306,12 @@ export function WorkbenchClient() {
   // saved copy too, so a refresh never resurrects data the user just removed.
   // (loadWorkspace above runs first on mount, so it captures saved data before this.)
   useEffect(() => {
-    if (taxCase && transactions.length > 0) {
-      saveWorkspace({ taxCase, transactions, review });
+    if (currentCase && transactions.length > 0) {
+      saveWorkspace({ taxCase: currentCase, transactions, reviewState });
     } else {
       clearWorkspace();
     }
-  }, [taxCase, transactions, review]);
+  }, [currentCase, transactions, reviewState]);
 
   const openCsvUpload = () => {
     if (!isProfileComplete) {
@@ -296,56 +330,55 @@ export function WorkbenchClient() {
       return;
     }
 
-    setIsLoading(true);
-    setNotice(null);
+    setImportState({ kind: "reading" });
 
+    // Every path below must land in a settled state — "reading" is never left behind.
     try {
       const csvText = await file.text();
       const preview = previewBankStatementCsv(csvText, loadSavedColumnMappings());
 
       if (preview.status === "ready") {
-        importStatementPreview(preview);
-        setPendingImport(null);
+        setImportState(importStatementPreview(preview));
         return;
       }
 
       if (preview.status === "needs_mapping") {
-        setPendingImport({
-          csvText,
-          fileName: file.name,
-          preview,
-          mapping: initialMappingFromPreview(preview)
-        });
-        setNotice({
-          kind: "info",
-          text: preview.message ?? "We could not confidently read this statement. Confirm the column mapping below."
+        setImportState({
+          kind: "needs_mapping",
+          pending: {
+            csvText,
+            fileName: file.name,
+            preview,
+            mapping: initialMappingFromPreview(preview)
+          },
+          hint:
+            preview.message ??
+            "We could not confidently read this statement. Confirm the column mapping below."
         });
         return;
       }
 
-      setNotice({ kind: "error", text: preview.message ?? "The CSV file could not be parsed." });
+      setImportState({ kind: "failed", message: preview.message ?? "The CSV file could not be parsed." });
     } catch (caughtError) {
-      setNotice({ kind: "error", text: formatCsvUploadError(caughtError) });
+      setImportState({ kind: "failed", message: formatCsvUploadError(caughtError) });
     } finally {
-      setIsLoading(false);
       input.value = "";
     }
   };
 
-  const importStatementPreview = (preview: ImportPreview, confirmedMapping = false) => {
+  // Adds the statement to the workspace and returns where the upload ends up.
+  const importStatementPreview = (preview: ImportPreview, confirmedMapping = false): ImportState => {
     if (preview.rows.length === 0) {
-      setNotice({
-        kind: "error",
-        text: preview.message ?? "No transaction rows could be read from this statement."
-      });
-      return;
+      return {
+        kind: "failed",
+        message: preview.message ?? "No transaction rows could be read from this statement."
+      };
     }
 
     // Reuse the existing case so statements accumulate; create one on first import.
     const activeCase = TaxCaseSchema.parse({
       ...(taxCase ?? createCase(profile)),
-      businessProfile: profile,
-      status: "transactions_imported"
+      businessProfile: profile
     });
     const importId = crypto.randomUUID();
     const classified = classifyTransactions(
@@ -359,47 +392,49 @@ export function WorkbenchClient() {
 
     setTaxCase(activeCase);
     setTransactions((current) => [...current, ...importedRows]);
-    setReview(null);
-    setIsReviewStale(false);
-    setNotice({ kind: "info", text: importSummaryNotice(preview) });
+    setReviewState(REVIEW_NOT_RUN);
+    return { kind: "imported", summary: importSummaryNotice(preview) };
   };
 
   const updatePendingMapping = (patch: Partial<ColumnMapping>) => {
-    setPendingImport((current) =>
-      current ? { ...current, mapping: { ...current.mapping, ...patch } } : current
+    setImportState((current) =>
+      current.kind === "needs_mapping"
+        ? {
+            ...current,
+            pending: { ...current.pending, mapping: { ...current.pending.mapping, ...patch } }
+          }
+        : current
     );
   };
 
   const confirmPendingImport = () => {
-    if (!pendingImport) {
+    if (importState.kind !== "needs_mapping") {
       return;
     }
 
-    const preview = previewBankStatementCsv(pendingImport.csvText, [], pendingImport.mapping);
+    const { pending } = importState;
+    const preview = previewBankStatementCsv(pending.csvText, [], pending.mapping);
 
     if (preview.status !== "ready") {
-      setPendingImport({ ...pendingImport, preview });
-      setNotice({
-        kind: "error",
-        text: preview.message ?? "The selected columns still do not produce transaction rows."
+      setImportState({
+        ...importState,
+        pending: { ...pending, preview },
+        error: preview.message ?? "The selected columns still do not produce transaction rows."
       });
       return;
     }
 
-    importStatementPreview(preview, true);
-    setPendingImport(null);
+    setImportState(importStatementPreview(preview, true));
   };
 
   const cancelPendingImport = () => {
-    setPendingImport(null);
-    setNotice(null);
+    setImportState(IMPORT_IDLE);
   };
 
   const removeStatement = (importId: string) => {
     setTransactions((current) => current.filter((transaction) => transaction.importId !== importId));
-    setReview(null);
-    setIsReviewStale(false);
-    setReviewJump(null);
+    setReviewState(REVIEW_NOT_RUN);
+    setReviewNavigation(NAVIGATION_IDLE);
   };
 
   const clearAll = () => {
@@ -409,12 +444,12 @@ export function WorkbenchClient() {
 
     setTaxCase(null);
     setTransactions([]);
-    setReview(null);
-    setIsReviewStale(false);
-    setFocusedTransactionId(null);
-    setReviewJump(null);
+    setReviewState(REVIEW_NOT_RUN);
+    setReviewError(null);
+    setFocusRequest(null);
+    setReviewNavigation(NAVIGATION_IDLE);
     setTransactionSearch("");
-    setNotice(null);
+    setImportState(IMPORT_IDLE);
   };
 
   // Restores the rows a category change fanned out to. Rows the user touched
@@ -470,21 +505,20 @@ export function WorkbenchClient() {
       );
     }
 
-    if (review) {
-      setIsReviewStale(true);
-    }
+    setReviewState(markReviewStale);
 
     // Close the loop on a flag-initiated edit: editing the row "Open
     // transaction" jumped to returns the user to where that flag was — the
     // card itself if it's still open, otherwise the nearest remaining one.
     // Any other edit means they're working the table now, so the pending
     // return is dropped rather than yanking them later.
-    if (reviewJump) {
-      const { transactionId: jumpTransactionId, suggestionId, flagIds } = reviewJump;
-      setReviewJump(null);
-      if (jumpTransactionId === transactionId) {
-        setPendingReviewReturn({ suggestionId, flagIds });
-      }
+    if (reviewNavigation.kind === "at_transaction") {
+      const { suggestionId, flagIds } = reviewNavigation;
+      setReviewNavigation(
+        reviewNavigation.transactionId === transactionId
+          ? { kind: "returning", suggestionId, flagIds }
+          : NAVIGATION_IDLE
+      );
     }
   };
 
@@ -492,72 +526,67 @@ export function WorkbenchClient() {
   // flag's card — a timeout scheduled in the handler can fire first and
   // scroll to a card that is about to disappear. An effect can't.
   useEffect(() => {
-    if (!pendingReviewReturn) {
+    if (reviewNavigation.kind !== "returning") {
       return;
     }
 
-    const { suggestionId, flagIds } = pendingReviewReturn;
+    const { suggestionId, flagIds } = reviewNavigation;
     /* eslint-disable-next-line react-hooks/set-state-in-effect */
-    setPendingReviewReturn(null);
+    setReviewNavigation(NAVIGATION_IDLE);
     const target =
       document.getElementById(`flag-${suggestionId}`) ??
       findNearestRemainingFlag(flagIds, `flag-${suggestionId}`) ??
       document.getElementById("review");
     target?.scrollIntoView({ block: "start" });
-  }, [pendingReviewReturn]);
+  }, [reviewNavigation]);
 
   const updateProfile = (nextProfile: BusinessProfile) => {
     setProfile(nextProfile);
-    if (review) {
-      setIsReviewStale(true);
-    }
+    setReviewState(markReviewStale);
   };
 
   const runReview = () => {
-    if (!taxCase || transactions.length === 0) {
+    if (!currentCase || transactions.length === 0) {
       return;
     }
 
     setIsReviewing(true);
-    setNotice(null);
+    setReviewError(null);
+    // A new run supersedes the last upload's outcome message; an
+    // in-progress column mapping is still waiting on the user, so it stays.
+    setImportState((current) =>
+      current.kind === "imported" || current.kind === "failed" ? IMPORT_IDLE : current
+    );
 
     try {
-      const caseForReview: TaxCase = {
-        ...taxCase,
-        businessProfile: profile,
-        status: "reviewed"
-      };
-      const review = runReviewEngine({
-        taxCase: caseForReview,
+      const output = runReviewEngine({
+        taxCase: { ...currentCase, status: "reviewed" },
         transactions,
         rules: loadStaticTaxRules()
       });
-      setTaxCase(caseForReview);
-      setReview(review);
-      setIsReviewStale(false);
+      setReviewState(reviewCompleted(output));
       window.setTimeout(() => {
         document.getElementById("review")?.scrollIntoView({ block: "start" });
       }, 0);
     } catch (caughtError) {
       console.error(caughtError);
-      setNotice({ kind: "error", text: "The review couldn’t be completed. Please try again." });
+      setReviewError("The review couldn’t be completed. Please try again.");
     } finally {
       setIsReviewing(false);
     }
   };
 
   const updateDecision = (suggestionId: string, userDecision: UserDecision) => {
-    if (!taxCase || !review) {
-      return;
-    }
-
-    const nextReview = applySuggestionDecision(review, suggestionId, userDecision);
-    setReview(nextReview);
+    setReviewState((current) =>
+      updateReviewOutput(current, (output) => applySuggestionDecision(output, suggestionId, userDecision))
+    );
   };
 
   const focusTransaction = (transactionId: string, suggestionId: string) => {
-    setFocusedTransactionId(transactionId);
-    setReviewJump({
+    focusRequestIdRef.current += 1;
+    setFocusRequest({ transactionId, requestId: focusRequestIdRef.current });
+    setReviewNavigation({
+      kind: "at_transaction",
       transactionId,
       suggestionId,
       flagIds: Array.from(document.querySelectorAll(".flag[id]"), (flag) => flag.id)
@@ -612,10 +641,9 @@ export function WorkbenchClient() {
         isLoading={isLoading}
         isReviewing={isReviewing}
         isProfileComplete={isProfileComplete}
-        hasPendingChanges={isReviewStale}
-        canReview={Boolean(isProfileComplete && taxCase && transactions.length > 0)}
+        reviewStatus={reviewState.kind}
+        canReview={Boolean(isProfileComplete && currentCase && transactions.length > 0)}
         canExport={canExport}
-        hasReview={Boolean(review)}
         onUploadCsv={openCsvUpload}
         onReview={runReview}
         onExport={scrollToExport}
@@ -656,7 +684,7 @@ export function WorkbenchClient() {
           ) : null}
           <TransactionReviewTable
             transactions={transactions}
-            focusedTransactionId={focusedTransactionId}
+            focusRequest={focusRequest}
             searchQuery={transactionSearch}
             onSearchChange={setTransactionSearch}
             onUpdate={updateTransaction}
@@ -696,12 +724,14 @@ export function WorkbenchClient() {
             type="button"
             variant="primary"
             icon={<RefreshCw size={16} aria-hidden="true" className={isReviewing ? "spin" : undefined} />}
-            disabled={!isProfileComplete || !taxCase || transactions.length === 0 || isReviewing}
+            disabled={!isProfileComplete || !currentCase || transactions.length === 0 || isReviewing}
             onClick={runReview}
           >
             {isReviewing ? "Reviewing…" : review ? "Review and optimize again" : "Review and optimize"}
           </Button>
         </div>
+
+        <NoticeBanner notice={reviewError ? { kind: "error", text: reviewError } : null} />
 
         {isReviewStale ? (
           <div className="stale-banner" role="alert">
@@ -791,11 +821,11 @@ export function WorkbenchClient() {
                   : "Attach receipts or mark evidence not applicable before accountant review."}
               </ChecklistItem>
               <ChecklistItem
-                status={review && !isReviewStale ? "complete" : "pending"}
+                status={reviewState.kind === "current" ? "complete" : "pending"}
                 label={
-                  review && !isReviewStale
+                  reviewState.kind === "current"
                     ? "Review trail included"
-                    : isReviewStale
+                    : reviewState.kind === "stale"
                       ? "Review needs rerun"
                       : "Review not run yet"
                 }
@@ -806,9 +836,9 @@ export function WorkbenchClient() {
           </div>
         </Card>
 
-        {taxCase && currentReview ? (
+        {currentCase && currentReview ? (
           <ExportActions
-            taxCase={taxCase}
+            taxCase={currentCase}
             transactions={transactions}
             review={currentReview}
             canExport={canExport}
@@ -828,6 +858,20 @@ export function WorkbenchClient() {
       </section>
     </AppShell>
   );
+}
+
+function noticeForImport(state: ImportState): Notice | null {
+  switch (state.kind) {
+    case "needs_mapping":
+      return state.error ? { kind: "error", text: state.error } : { kind: "info", text: state.hint };
+    case "imported":
+      return { kind: "info", text: state.summary };
+    case "failed":
+      return { kind: "error", text: state.message };
+    case "idle":
+    case "reading":
+      return null;
+  }
 }
 
 function formatCsvUploadError(error: unknown): string {

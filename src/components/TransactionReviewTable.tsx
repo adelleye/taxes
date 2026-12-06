@@ -26,9 +26,20 @@ const TRANSACTION_PAGE_SIZE = 50;
 // "Review" nag on hundreds of micro-debits buries the rows that matter.
 const REVIEW_TAG_MINIMUM_DEBIT = 10000;
 
+/**
+ * A request to bring a row into view. The requestId makes each "Open
+ * transaction" click its own event: keying "handled" on the transaction id
+ * alone meant re-opening the same row (or a second flag on it) after paging
+ * away was ignored, because that id had already been handled once.
+ */
+export interface TransactionFocusRequest {
+  transactionId: string;
+  requestId: number;
+}
+
 interface TransactionReviewTableProps {
   transactions: Transaction[];
-  focusedTransactionId?: string | null;
+  focusRequest?: TransactionFocusRequest | null;
   searchQuery?: string;
   onSearchChange?: (query: string) => void;
   onUpdate: (transactionId: string, patch: Partial<Transaction>) => void;
@@ -41,7 +52,7 @@ interface TransactionReviewTableProps {
 
 export function TransactionReviewTable({
   transactions,
-  focusedTransactionId,
+  focusRequest,
   searchQuery,
   onSearchChange,
   onUpdate,
@@ -103,16 +114,19 @@ export function TransactionReviewTable({
     (currentPageIndex + 1) * TRANSACTION_PAGE_SIZE
   );
 
-  // Jump to a newly focused transaction ONCE, then let go. Without the
-  // handled-ref, this effect re-fires on every page change and drags the
-  // user back to the focused row's page — "Next" becomes unclickable.
-  const lastHandledFocusRef = useRef<string | null>(null);
+  const focusedTransactionId = focusRequest?.transactionId ?? null;
+
+  // Serve each focus request ONCE, then let go. Without the handled-ref, this
+  // effect re-fires on every page change and drags the user back to the
+  // focused row's page — "Next" becomes unclickable.
+  const lastHandledFocusRequestRef = useRef<number | null>(null);
   useEffect(() => {
-    if (!focusedTransactionId || focusedTransactionId === lastHandledFocusRef.current) {
+    if (!focusRequest || focusRequest.requestId === lastHandledFocusRequestRef.current) {
       return;
     }
 
-    const targetIndex = visibleTransactionIndexById.get(focusedTransactionId);
+    const { transactionId: targetTransactionId, requestId } = focusRequest;
+    const targetIndex = visibleTransactionIndexById.get(targetTransactionId);
     if (targetIndex === undefined) {
       return;
     }
@@ -123,13 +137,13 @@ export function TransactionReviewTable({
       return;
     }
 
-    lastHandledFocusRef.current = focusedTransactionId;
+    lastHandledFocusRequestRef.current = requestId;
     window.setTimeout(() => {
       document
-        .getElementById(`transaction-${focusedTransactionId}`)
+        .getElementById(`transaction-${targetTransactionId}`)
         ?.scrollIntoView({ block: "nearest", inline: "nearest" });
     }, 0);
-  }, [currentPageIndex, focusedTransactionId, visibleTransactionIndexById]);
+  }, [currentPageIndex, focusRequest, visibleTransactionIndexById]);
 
   const updateSearchQuery = (nextQuery: string) => {
     setPageIndex(0);
