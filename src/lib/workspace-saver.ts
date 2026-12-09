@@ -49,12 +49,9 @@ export class WorkspaceSaver<T> {
     clearTimeout(this.timer);
     this.timer = undefined;
 
-    if (!this.inFlight) {
-      this.inFlight = this.drain().finally(() => {
-        this.inFlight = null;
-      });
-    }
-
+    this.inFlight ??= this.drain().finally(() => {
+      this.inFlight = null;
+    });
     return this.inFlight;
   }
 
@@ -78,10 +75,15 @@ export class WorkspaceSaver<T> {
 
       // A change that arrived mid-write is written next and decides the
       // status; a failure is only reported if it is the latest word.
-      if (!this.pending) {
+      if (!this.hasPending()) {
         this.setStatus(succeeded ? "saved" : "failed");
       }
     }
+  }
+
+  // A method, not a field read: `schedule` can refill `pending` while a write is awaited.
+  private hasPending(): boolean {
+    return this.pending !== null;
   }
 
   private setStatus(status: SaveStatus) {

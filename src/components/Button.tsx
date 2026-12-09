@@ -1,26 +1,16 @@
-"use client";
-
 import clsx from "clsx";
-import { forwardRef, type ButtonHTMLAttributes, type ReactNode } from "react";
+import type { ButtonHTMLAttributes, ReactNode } from "react";
 
 interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
-  variant?: "primary" | "secondary" | "ghost";
+  primary?: boolean;
   icon?: ReactNode;
 }
 
-export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button(
-  { variant = "secondary", icon, className, children, type = "button", ...props },
-  ref
-) {
+export function Button({ primary = false, icon, className, children, ...props }: ButtonProps) {
   return (
-    <button
-      ref={ref}
-      type={type}
-      className={clsx("btn", variant === "primary" ? "btn-primary" : "btn-ghost", className)}
-      {...props}
-    >
+    <button type="button" className={clsx("btn", primary ? "btn-primary" : "btn-ghost", className)} {...props}>
       {icon}
       {children}
     </button>
   );
-});
+}

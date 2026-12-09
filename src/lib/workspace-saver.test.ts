@@ -82,11 +82,7 @@ describe("WorkspaceSaver", () => {
 
   it("reports a failed write, and recovers on the next successful one", async () => {
     let fail = true;
-    const write = vi.fn(async () => {
-      if (fail) {
-        throw new Error("quota");
-      }
-    });
+    const write = vi.fn(() => (fail ? Promise.reject(new Error("quota")) : Promise.resolve()));
     const { saver, statuses } = setup(write);
 
     saver.schedule("a");

@@ -1,265 +1,188 @@
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import {
-  confirmBankStatementImport,
-  createHeaderFingerprint,
-  createImportedTransactions,
-  createSavedColumnMapping,
-  findSavedColumnMapping,
-  parseBankStatementCsv,
-  previewBankStatementCsv,
-  REQUIRED_BANK_STATEMENT_HEADERS
-} from "@/domain/import/csv";
-import { loadSeedCsvText } from "@/domain/test-fixtures";
+import { EMPTY_MAPPING, fingerprint, NEEDS_MAPPING, parseAmount, parseDate, previewCsv, toTransactions } from "@/domain/import/csv";
+import { readCsv, rowsOf } from "@/domain/test-fixtures";
 
-const header = REQUIRED_BANK_STATEMENT_HEADERS.join(",");
+const fixture = (name: string) => readCsv("src", "domain", "import", "fixtures", name);
 
-function fixture(name: string): string {
-  return readFileSync(join(process.cwd(), "src", "domain", "import", "fixtures", name), "utf8");
+function ready(...args: Parameters<typeof previewCsv>) {
+  const preview = previewCsv(...args);
+  if (preview.status !== "ready") throw new Error(`Expected ready, got ${preview.status}`);
+  return preview;
 }
 
-describe("previewBankStatementCsv", () => {
-  it("keeps the production-shaped seed statement importable", () => {
-    const preview = previewBankStatementCsv(loadSeedCsvText());
+describe("previewCsv", () => {
+  it("keeps the seed statement importable", () => {
+    const { parsed } = ready(readCsv("seed", "sample-statement.csv"));
 
-    expect(preview.status).toBe("ready");
-    expect(preview.rowIssues).toHaveLength(0);
-    expect(preview.rows).toHaveLength(11);
-    expect(preview.rows[0]).toMatchObject({
+    expect(parsed.issues).toHaveLength(0);
+    expect(parsed.rows).toHaveLength(11);
+    expect(parsed.rows[0]).toMatchObject({
       date: "2026-01-03",
       description: "CUSTOMER PAYMENT INV-1001",
       credit: 12000000,
       debit: 0,
-      sourceAccount: "GTB-001"
+      sourceAccount: "GTB-001",
+      rowNumber: 2
     });
-    expect(preview.rows[10]?.debit).toBe(1000000);
+    expect(parsed.rows[10]?.debit).toBe(1000000);
   });
 
-  it("normalizes the sanitized Providus-style CSV and reconciles statement totals", () => {
-    const preview = previewBankStatementCsv(fixture("providus-statement.csv"));
+  it("reads a bank letterhead statement and reconciles totals and balances", () => {
+    const { mapping, parsed } = ready(fixture("providus-statement.csv"));
 
-    expect(preview.status).toBe("ready");
-    expect(preview.headerRowIndex).toBe(18);
-    expect(preview.mapping).toMatchObject({
+    expect(mapping).toMatchObject({
       date: "Transaction Date",
       description: "Transaction Details",
-      debit: "Debit Amount",
-      credit: "Credit Amount",
+      amount: { kind: "split", out: "Debit Amount", in: "Credit Amount" },
       balance: "Current Balance",
-      reference: "DOC-NUM",
-      amountMode: "debit_credit_columns"
+      reference: "DOC-NUM"
     });
-    expect(preview.rows).toHaveLength(399);
-    expect(preview.reconciliation).toMatchObject({
-      transactionCount: 399,
-      skippedCount: 5,
-      debitTotal: 48574497.94,
-      creditTotal: 47425207.5,
-      declaredDebitMatches: true,
-      declaredCreditMatches: true,
-      balanceWalkPass: true
-    });
-    expect(preview.metadata).toMatchObject({
-      bankName: "PROVIDUS BANK",
-      accountName: "SANITIZED COMPANY LIMITED",
-      accountNumberMasked: "****2534",
-      statementPeriodStart: "2026-04-01",
-      statementPeriodEnd: "2026-06-03",
-      openingBalance: 1288486.27,
-      closingBalance: 139195.83,
-      declaredDebitTotal: 48574497.94,
-      declaredCreditTotal: 47425207.5
-    });
-    expect(preview.rows[0]).toMatchObject({
+    expect(parsed.rows).toHaveLength(399);
+    expect(parsed.checks).toEqual(["totals matched", "balance check passed"]);
+    expect(parsed.rows[0]).toMatchObject({
       date: "2026-04-02",
       debit: 285291.89,
       credit: 0,
       balance: 1003194.38,
       sourceAccount: "****2534",
       sourceBank: "PROVIDUS BANK",
-      originalRowNumber: 20,
+      rowNumber: 20,
       reference: "DOC-0001"
     });
-    expect(preview.rows[0]?.rawSource).toMatchObject({
-      "Debit Amount": "285,291.89",
-      "Current Balance": "1,003,194.38"
-    });
-    expect(preview.rowIssues.map((issue) => issue.message)).toEqual([
-      "Non-transaction row",
-      "Non-transaction row",
-      "Blank row",
-      "Non-transaction row",
-      "Non-transaction row"
+    expect(parsed.rows[0]?.raw).toMatchObject({ "Debit Amount": "285,291.89", "Current Balance": "1,003,194.38" });
+    expect(parsed.issues.map((issue) => [issue.message, issue.error])).toEqual([
+      ["Non-transaction row", false],
+      ["Non-transaction row", false],
+      ["Non-transaction row", false],
+      ["Non-transaction row", false]
     ]);
   });
 
-  it("imports a single signed amount CSV as debit or credit by sign", () => {
-    const preview = previewBankStatementCsv(fixture("signed-amount.csv"));
+  it("flags a statement whose totals don't match the declared totals", () => {
+    const csv = fixture("providus-statement.csv").replace("SANITIZED DEBIT TRANSACTION 399,03/06/2026,\"74,038.32\"", "SANITIZED DEBIT TRANSACTION 399,03/06/2026,\"74,000.00\"");
 
-    expect(preview.status).toBe("ready");
-    expect(preview.mapping?.amountMode).toBe("signed_amount");
-    expect(preview.rows).toHaveLength(3);
-    expect(preview.rows[0]).toMatchObject({ credit: 2500, debit: 0 });
-    expect(preview.rows[1]).toMatchObject({ debit: 750.25, credit: 0 });
+    expect(ready(csv).parsed.checks).toEqual(["totals need review", "balance check needs review"]);
   });
 
-  it("imports a money-in/money-out CSV", () => {
-    const preview = previewBankStatementCsv(fixture("money-in-out.csv"));
+  it("reads a single signed amount column by sign", () => {
+    const { mapping, parsed } = ready(fixture("signed-amount.csv"));
 
-    expect(preview.status).toBe("ready");
-    expect(preview.mapping?.amountMode).toBe("money_in_money_out");
-    expect(preview.rows).toHaveLength(3);
-    expect(preview.rows[0]).toMatchObject({ credit: 5000, debit: 0 });
-    expect(preview.rows[1]).toMatchObject({ debit: 1500, credit: 0 });
+    expect(mapping.amount).toEqual({ kind: "signed", column: "Amount" });
+    expect(parsed.rows).toHaveLength(3);
+    expect(parsed.rows[0]).toMatchObject({ credit: 2500, debit: 0, reference: "R-001" });
+    expect(parsed.rows[1]).toMatchObject({ debit: 750.25, credit: 0 });
   });
 
-  it("returns a mapping preview instead of a missing-columns dead end", () => {
-    const preview = previewBankStatementCsv(fixture("ambiguous-mapping.csv"));
+  it("reads money-in/money-out columns", () => {
+    const { mapping, parsed } = ready(fixture("money-in-out.csv"));
 
-    expect(preview.status).toBe("needs_mapping");
-    expect(preview.headers).toEqual(["Posted", "Details", "Value"]);
-    expect(preview.message).toBe("We could not confidently read this statement. Confirm the column mapping below.");
-    expect(preview.message).not.toContain("missing required columns");
-    expect(() => parseBankStatementCsv(fixture("ambiguous-mapping.csv"))).toThrow(
-      "Confirm the column mapping below"
-    );
+    expect(mapping.amount).toEqual({ kind: "split", out: "Money Out", in: "Money In" });
+    expect(parsed.rows[0]).toMatchObject({ credit: 5000, debit: 0, counterparty: "Customer A" });
+    expect(parsed.rows[1]).toMatchObject({ debit: 1500, credit: 0 });
   });
 
-  it("can confirm a manual mapping after auto-detection needs help", () => {
-    const { rows, skipped } = confirmBankStatementImport(fixture("ambiguous-mapping.csv"), {
-      date: "Posted",
-      description: "Details",
-      amount: "Value",
-      balance: "",
-      amountMode: "signed_amount",
-      dateFormat: "DD/MM/YYYY"
-    });
+  it("asks for a mapping instead of dead-ending, then imports with it", () => {
+    const csv = fixture("ambiguous-mapping.csv");
+    const preview = previewCsv(csv);
 
-    expect(skipped).toHaveLength(0);
-    expect(rows).toHaveLength(2);
-    expect(rows[0]).toMatchObject({ date: "2026-05-01", credit: 5000 });
-    expect(rows[1]).toMatchObject({ date: "2026-05-02", debit: 1500 });
+    expect(preview).toMatchObject({ status: "needs_mapping", message: NEEDS_MAPPING, headers: ["Posted", "Details", "Value"] });
+
+    const mapping = { ...EMPTY_MAPPING, date: "Posted", description: "Details", amount: { kind: "signed" as const, column: "Value" } };
+    const { parsed } = ready(csv, [], mapping);
+    expect(parsed.issues).toHaveLength(0);
+    expect(parsed.rows.map((r) => [r.date, r.debit, r.credit])).toEqual([
+      ["2026-05-01", 0, 5000],
+      ["2026-05-02", 1500, 0]
+    ]);
+  });
+
+  it("asks again when a confirmed mapping reads nothing", () => {
+    const mapping = { ...EMPTY_MAPPING, date: "Details", description: "Posted", amount: { kind: "signed" as const, column: "Value" } };
+
+    expect(previewCsv(fixture("ambiguous-mapping.csv"), [], mapping).status).toBe("needs_mapping");
+  });
+
+  it("reuses a saved mapping for the same header layout", () => {
+    const csv = fixture("ambiguous-mapping.csv");
+    const mapping = { ...EMPTY_MAPPING, date: "Posted", description: "Details", amount: { kind: "signed" as const, column: "Value" } };
+    const saved = [{ fingerprint: fingerprint(["Posted", "Details", "Value"]), mapping }];
+
+    expect(ready(csv, saved).parsed.rows).toHaveLength(2);
+    expect(fingerprint(["Posted", "Details", "Value"])).toBe(fingerprint([" posted", "DETAILS", "value"]));
   });
 
   it("reads the first matching column when normalized headers collide", () => {
-    // "DEBIT" and "debit " both normalize to "debit"; the duplicate carries
-    // decoy values so a silent switch to last-match fails this test.
-    const csv = [
-      "Posted,Details,DEBIT,Credit,debit ,Balance",
-      "01/05/2026,CUSTOMER RECEIPT,,5000,111111,5000",
-      "02/05/2026,SUPPLIER PAYMENT,2500,,999999,2500"
-    ].join("\n");
+    const csv = ["Posted,Details,DEBIT,Credit,debit ,Balance", "01/05/2026,CUSTOMER RECEIPT,,5000,111111,5000", "02/05/2026,SUPPLIER PAYMENT,2500,,999999,2500"].join("\n");
+    const mapping = { ...EMPTY_MAPPING, date: "Posted", description: "Details", amount: { kind: "split" as const, out: "Debit", in: "Credit" } };
 
-    const { rows, skipped } = confirmBankStatementImport(csv, {
-      date: "Posted",
-      description: "Details",
-      debit: "Debit",
-      credit: "Credit",
-      balance: "Balance",
-      amountMode: "debit_credit_columns",
-      dateFormat: "DD/MM/YYYY"
-    });
-
-    expect(skipped).toHaveLength(0);
-    expect(rows).toHaveLength(2);
-    expect(rows[0]).toMatchObject({ debit: 0, credit: 5000 });
-    expect(rows[1]).toMatchObject({ debit: 2500, credit: 0 });
-  });
-
-  it("reports invalid date rows without failing the whole file", () => {
-    const csv = [
-      "Date,Narration,Debit,Credit,Running Balance",
-      "2026-05-01,CUSTOMER RECEIPT,,1000,1000",
-      "not-a-date,BAD ROW,,500,1500",
-      "2026-05-03,OFFICE RENT,200,,1300"
-    ].join("\n");
-    const preview = previewBankStatementCsv(csv);
-
-    expect(preview.status).toBe("ready");
-    expect(preview.rows).toHaveLength(2);
-    expect(preview.rowIssues).toEqual([
-      {
-        rowNumber: 3,
-        severity: "error",
-        message: "Date could not be parsed",
-        rawRow: ["not-a-date", "BAD ROW", "", "500", "1500"]
-      }
+    expect(ready(csv, [], mapping).parsed.rows.map((r) => [r.debit, r.credit])).toEqual([
+      [0, 5000],
+      [2500, 0]
     ]);
   });
 
-  it("normalizes currency symbols, separators, whitespace and parentheses", () => {
-    const csv = [
-      "Posted Date,Narration,Amount,Running Balance",
-      "01/05/2026,CUSTOMER RECEIPT,\" ₦2,500.50 \",\"2,500.50\"",
-      "02/05/2026,SUPPLIER PAYMENT,\"(NGN 1,200.25)\",\"1,300.25\"",
-      "03/05/2026,CUSTOMER RECEIPT,\"N 300.00\",\"1,600.25\""
-    ].join("\n");
-    const preview = previewBankStatementCsv(csv);
+  it("reports unreadable rows without failing the whole file", () => {
+    const csv = ["Date,Narration,Debit,Credit,Running Balance", "2026-05-01,CUSTOMER RECEIPT,,1000,1000", "not-a-date,BAD ROW,,500,1500", "2026-05-03,OFFICE RENT,200,,1300", "2026-05-04,EMPTY ROW,,,1300"].join("\n");
+    const { parsed } = ready(csv);
 
-    expect(preview.status).toBe("ready");
-    expect(preview.rows.map((row) => [row.debit, row.credit])).toEqual([
-      [0, 2500.5],
-      [1200.25, 0],
-      [0, 300]
+    expect(parsed.rows).toHaveLength(2);
+    expect(parsed.issues).toEqual([
+      { row: 3, message: "Date could not be parsed", error: true },
+      { row: 5, message: "No debit or credit amount", error: false }
     ]);
   });
 
-  it("creates and finds saved mappings by stable header fingerprint", () => {
-    const preview = previewBankStatementCsv(fixture("providus-statement.csv"));
-    const saved = createSavedColumnMapping(
-      preview.headers,
-      preview.mapping!,
-      "PROVIDUS BANK",
-      new Date("2026-06-03T10:00:00.000Z")
-    );
+  it("keeps quoted fields with commas", () => {
+    const csv = ["date,description,counterparty,debit,credit,balance,sourceAccount", "2026-02-01,\"CUSTOMER PAYMENT, INV-2001\",Customer C,,15000000,15000000,GTB-002", "2026-02-02,OFFICE RENT FEBRUARY,Landlord Ltd,\"1,250,000\",,13750000,GTB-002"].join("\n");
+    const rows = rowsOf(csv);
 
-    expect(saved.fingerprint).toBe(createHeaderFingerprint(preview.headers));
-    expect(findSavedColumnMapping(preview.headers, [saved])).toEqual(saved);
-  });
-});
-
-describe("parseBankStatementCsv", () => {
-  it("keeps the old parsed-statement return shape", () => {
-    const { rows, skipped } = parseBankStatementCsv(fixture("sample-statement.csv"));
-
-    expect(skipped).toHaveLength(0);
-    expect(rows).toHaveLength(11);
-  });
-
-  it("parses uploaded CSV text with edited amounts and quoted fields", () => {
-    const uploadedCsv = [
-      header,
-      "2026-02-01,\"CUSTOMER PAYMENT, INV-2001\",Customer C,,15000000,15000000,GTB-002",
-      "2026-02-02,OFFICE RENT FEBRUARY,Landlord Ltd,\"1,250,000\",,13750000,GTB-002"
-    ].join("\n");
-
-    const { rows } = parseBankStatementCsv(uploadedCsv);
-
-    expect(rows).toHaveLength(2);
+    expect(rows[0]?.description).toBe("CUSTOMER PAYMENT, INV-2001");
     expect(rows[1]).toMatchObject({ debit: 1250000, credit: 0, balance: 13750000 });
   });
+
+  it("fails an empty file", () => {
+    expect(previewCsv("\n\n").status).toBe("failed");
+  });
 });
 
-describe("createImportedTransactions", () => {
-  const { rows } = parseBankStatementCsv(
-    [header, "2026-02-01,ROW,Customer C,,1000,1000,GTB-002"].join("\n")
-  );
-
-  it("tags each row with the importId and a namespaced id", () => {
-    const transactions = createImportedTransactions(rows, "case-local", "import-123");
-
-    expect(transactions[0]).toMatchObject({
-      caseId: "case-local",
-      importId: "import-123",
-      id: "import-123-txn-001"
-    });
+describe("parseAmount", () => {
+  it.each([
+    [" ₦2,500.50 ", 2500.5],
+    ["(NGN 1,200.25)", -1200.25],
+    ["N 300.00", 300],
+    ["-1,500.00", -1500],
+    ["", 0],
+    ["abc", null]
+  ])("%j → %j", (input, expected) => {
+    expect(parseAmount(input.trim())).toBe(expected);
   });
+});
 
-  it("defaults the importId to the caseId for single-statement callers", () => {
-    const transactions = createImportedTransactions(rows, "case-local");
+describe("parseDate", () => {
+  it.each([
+    ["2026-05-01", false, "2026-05-01"],
+    ["01/05/2026", false, "2026-05-01"],
+    ["01/05/2026", true, "2026-01-05"],
+    ["03-06-2026", false, "2026-06-03"],
+    ["5 Jan 2026", false, "2026-01-05"],
+    ["02/04/2026 10:22:01", false, "2026-04-02"],
+    ["31/02/2026", false, null],
+    ["not-a-date", false, null]
+  ])("%s (month first: %s) → %s", (input, monthFirst, expected) => {
+    expect(parseDate(input, monthFirst)).toBe(expected);
+  });
+});
 
-    expect(transactions[0]?.importId).toBe("case-local");
-    expect(transactions[0]?.id).toBe("case-local-txn-001");
+describe("toTransactions", () => {
+  it("tags each row with its import, a namespaced id, a category and no evidence yet", () => {
+    const [transaction] = toTransactions(rowsOf(readCsv("seed", "sample-statement.csv")), "import-123");
+
+    expect(transaction).toMatchObject({
+      id: "import-123-txn-001",
+      importId: "import-123",
+      category: "revenue",
+      reviewedByUser: false,
+      evidence: "none"
+    });
   });
 });

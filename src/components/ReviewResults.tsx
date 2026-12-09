@@ -1,313 +1,140 @@
 "use client";
 
-import {
-  ArrowRight,
-  Check,
-  ChevronRight,
-  FileText,
-  Flag,
-  Sparkles,
-  TriangleAlert,
-  type LucideIcon
-} from "lucide-react";
-import { memo, useId, useMemo, useState } from "react";
-import type { ReviewItems } from "@/domain/review-decisions";
-import type {
-  ReviewSeverity,
-  TaxSuggestion,
-  Transaction,
-  UserDecision
-} from "@/domain/types";
-import { formatMoney, humanizeNarration } from "@/lib/format";
+import clsx from "clsx";
+import { ArrowRight, Check, ChevronRight, FileText, Flag as FlagIcon, Sparkles, TriangleAlert, type LucideIcon } from "lucide-react";
+import { memo, useId, useState } from "react";
+import { CATEGORY_LABELS, EVIDENCE_LABELS, SEVERITIES, type Decision, type Flag, type Severity, type Transaction } from "@/domain/model";
+import { RULES } from "@/domain/rules";
+import { formatMoney, humanizeNarration, signedAmount } from "@/lib/format";
 
-type ReviewFilter = "all" | "error" | "warning" | "suggestion";
+const DECISIONS = [
+  { decision: "accepted", label: "Accept", className: "sbtn", icon: <Check size={14} strokeWidth={2.6} aria-hidden="true" /> },
+  { decision: "rejected", label: "Reject", className: "sbtn reject", icon: null }
+] as const;
 
-const REVIEW_FILTERS: Array<{ value: ReviewFilter; label: string }> = [
-  { value: "all", label: "All" },
-  { value: "error", label: "Must fix" },
-  { value: "warning", label: "Worth a look" },
-  { value: "suggestion", label: "Savings" }
-];
-
-// "needs_review" exists in the domain (and in saved workspaces) but gets no
-// button: it pinned the flag open with no visible effect, which read as broken.
-const DECISION_ACTIONS: Array<{ value: UserDecision; label: string }> = [
-  { value: "accepted", label: "Accept" },
-  { value: "rejected", label: "Reject" }
-];
-
-const SEVERITY_META: Record<
-  ReviewSeverity,
-  { cls: string; kicker: string; dot: string; icon: LucideIcon }
-> = {
-  error: { cls: "err", kicker: "Must fix", dot: "gl-mustfix", icon: Flag },
-  warning: { cls: "warn", kicker: "Worth a look", dot: "gl-look", icon: TriangleAlert },
-  suggestion: { cls: "suggestion", kicker: "Saving", dot: "gl-save", icon: Sparkles }
+const LOOK: Record<Severity, { cls: string; label: string; dot: string; icon: LucideIcon }> = {
+  error: { cls: "err", label: "Must fix", dot: "gl-mustfix", icon: FlagIcon },
+  warning: { cls: "warn", label: "Worth a look", dot: "gl-look", icon: TriangleAlert },
+  suggestion: { cls: "suggestion", label: "Savings", dot: "gl-save", icon: Sparkles }
 };
 
-interface ReviewResultsProps {
-  review: ReviewItems;
-  transactions?: Transaction[];
-  onFocusTransaction?: (transactionId: string, suggestionId: string) => void;
-  onDecisionChange?: (suggestionId: string, userDecision: UserDecision) => void;
+interface ResultsProps {
+  /** Open flags only: fixed or decided ones stay in the export, not the queue. */
+  flags: readonly Flag[];
+  byId: ReadonlyMap<string, Transaction>;
+  onFocus: (transactionId: string) => void;
+  onDecide: (flagId: string, decision: Decision) => void;
 }
 
-// Memoized: with a large statement there can be over a thousand cards, and
-// re-rendering them on every unrelated keystroke is what made typing lag.
-// Callers must pass stable callbacks for this to hold.
-export const ReviewResults = memo(function ReviewResults({
-  review,
-  transactions = [],
-  onFocusTransaction,
-  onDecisionChange
-}: ReviewResultsProps) {
-  const [activeFilter, setActiveFilter] = useState<ReviewFilter>("all");
-  const transactionById = useMemo(() => {
-    const byId = new Map<string, Transaction>();
-    for (const transaction of transactions) {
-      byId.set(transaction.id, transaction);
-    }
-    return byId;
-  }, [transactions]);
-  // Handled flags leave the queue: resolved items stay in the review data
-  // (and the exported audit trail) but are not rendered.
-  const groups = useMemo(
-    () => [
-      {
-        value: "error" as const,
-        severity: "error" as const,
-        title: "Must fix",
-        openItems: review.errors.filter((item) => item.status === "open")
-      },
-      {
-        value: "warning" as const,
-        severity: "warning" as const,
-        title: "Worth a look",
-        openItems: review.warnings.filter((item) => item.status === "open")
-      },
-      {
-        value: "suggestion" as const,
-        severity: "suggestion" as const,
-        title: "Savings",
-        openItems: review.suggestions.filter((item) => item.status === "open")
-      }
-    ],
-    [review.errors, review.suggestions, review.warnings]
-  );
-  const counts = {
-    all: String(groups.reduce((total, group) => total + group.openItems.length, 0)),
-    error: String(groups[0].openItems.length),
-    warning: String(groups[1].openItems.length),
-    suggestion: String(groups[2].openItems.length)
-  };
-  const visibleGroups = (
-    activeFilter === "all" ? groups : groups.filter((group) => group.value === activeFilter)
-  ).filter((group) => group.openItems.length > 0);
+// Memoized: a big statement raises over a thousand cards; callers pass stable callbacks.
+export const ReviewResults = memo(function ReviewResults({ flags, byId, onFocus, onDecide }: ResultsProps) {
+  const [filter, setFilter] = useState<Severity | "all">("all");
+  const groups = SEVERITIES.map((severity) => ({ severity, flags: flags.filter((f) => RULES[f.ruleId].severity === severity) }));
+  const shown = groups.filter((g) => g.flags.length > 0 && (filter === "all" || filter === g.severity));
+  const tabs: readonly [Severity | "all", string, number][] = [["all", "All", flags.length], ...groups.map((g): [Severity, string, number] => [g.severity, LOOK[g.severity].label, g.flags.length])];
 
   return (
     <div className="review-results">
       <div className="segctl" role="tablist" aria-label="Review result filters">
-        {REVIEW_FILTERS.map((filter) => (
-          <button
-            key={filter.value}
-            type="button"
-            className={activeFilter === filter.value ? "seg active" : "seg"}
-            aria-selected={activeFilter === filter.value}
-            role="tab"
-            onClick={() => setActiveFilter(filter.value)}
-          >
-            {filter.label}
-            <span className="sc num">{counts[filter.value]}</span>
+        {tabs.map(([value, label, count]) => (
+          <button key={value} type="button" role="tab" className={filter === value ? "seg active" : "seg"} aria-selected={filter === value} onClick={() => { setFilter(value); }}>
+            {label}
+            <span className="sc num">{count}</span>
           </button>
         ))}
       </div>
 
-      {visibleGroups.length === 0 ? (
+      {shown.length === 0 ? (
         <div className="empty-state">
           <div>
-            <strong>{activeFilter === "all" ? "All flags handled" : "Nothing open here"}</strong>
-            <p>
-              {activeFilter === "all"
-                ? "Every flag has been fixed or decided. The full trail stays in the exported pack."
-                : "Every flag in this view has been fixed or decided."}
-            </p>
+            <strong>{filter === "all" ? "All flags handled" : "Nothing open here"}</strong>
+            <p>Every flag here has been fixed or decided. The full trail stays in the exported pack.</p>
           </div>
         </div>
       ) : (
-        visibleGroups.map((group) => (
-          <SuggestionGroup
-            key={group.value}
-            severity={group.severity}
-            title={group.title}
-            items={group.openItems}
-            transactionById={transactionById}
-            onFocusTransaction={onFocusTransaction}
-            onDecisionChange={onDecisionChange}
-          />
+        shown.map((group) => (
+          <section className="flag-group" key={group.severity}>
+            <div className="group-label">
+              <span className={`gl-dot ${LOOK[group.severity].dot}`} />
+              {LOOK[group.severity].label} · {group.flags.length}
+            </div>
+            {group.flags.map((flag) => (
+              <FlagCard key={flag.id} flag={flag} transaction={byId.get(flag.transactionIds[0] ?? "")} onFocus={onFocus} onDecide={onDecide} />
+            ))}
+          </section>
         ))
       )}
     </div>
   );
 });
 
-function SuggestionGroup({
-  severity,
-  title,
-  items,
-  transactionById,
-  onFocusTransaction,
-  onDecisionChange
-}: {
-  severity: ReviewSeverity;
-  title: string;
-  items: TaxSuggestion[];
-  transactionById: ReadonlyMap<string, Transaction>;
-  onFocusTransaction?: (transactionId: string, suggestionId: string) => void;
-  onDecisionChange?: (suggestionId: string, userDecision: UserDecision) => void;
-}) {
+// Gets its resolved row, not the lookup map: an untouched row keeps its identity, so editing one row re-renders only its cards.
+const FlagCard = memo(function FlagCard({ flag, transaction: t, onFocus, onDecide }: { flag: Flag; transaction: Transaction | undefined } & Pick<ResultsProps, "onFocus" | "onDecide">) {
+  const rule = RULES[flag.ruleId];
+  const look = LOOK[rule.severity];
+  const Icon = look.icon;
   return (
-    <section className="flag-group">
-      <div className="group-label">
-        <span className={`gl-dot ${SEVERITY_META[severity].dot}`} />
-        {title} · {items.length}
-      </div>
-      {items.map((item) => (
-        <SuggestionRow
-          key={item.id}
-          item={item}
-          sourceTransaction={findSourceTransaction(item, transactionById)}
-          onFocusTransaction={onFocusTransaction}
-          onDecisionChange={onDecisionChange}
-        />
-      ))}
-    </section>
-  );
-}
-
-// Receives its resolved transaction rather than the lookup map: the map is
-// rebuilt on every edit, while an untouched transaction keeps its identity —
-// so editing one row re-renders only the cards that point at it.
-const SuggestionRow = memo(function SuggestionRow({
-  item,
-  sourceTransaction,
-  onFocusTransaction,
-  onDecisionChange
-}: {
-  item: TaxSuggestion;
-  sourceTransaction: Transaction | undefined;
-  onFocusTransaction?: (transactionId: string, suggestionId: string) => void;
-  onDecisionChange?: (suggestionId: string, userDecision: UserDecision) => void;
-}) {
-  const meta = SEVERITY_META[item.severity];
-  const BadgeIcon = meta.icon;
-  const amount = sourceTransaction
-    ? sourceTransaction.credit > 0
-      ? sourceTransaction.credit
-      : -sourceTransaction.debit
-    : null;
-
-  return (
-    <article className={`flag ${meta.cls}`} id={`flag-${item.id}`}>
+    <article className={`flag ${look.cls}`} id={`flag-${flag.id}`}>
       <div className="flag-pad">
         <div className="flag-top">
-          <span className="flag-badge" aria-hidden="true">
-            <BadgeIcon />
-          </span>
+          <span className="flag-badge" aria-hidden="true"><Icon /></span>
           <div className="flag-head">
-            <div className="flag-kicker">{meta.kicker}</div>
-            <h4>{item.title}</h4>
-            <p className="flag-sub">{item.rationale}</p>
+            <div className="flag-kicker">{look.label}</div>
+            <h4>{rule.title}</h4>
+            <p className="flag-sub">{rule.why}</p>
           </div>
         </div>
 
-        {sourceTransaction && amount !== null ? (
+        {t ? (
           <div className="flag-txn">
             <div>
               <div className="ftxn-l">Transaction</div>
-              <div className="ftxn-n">{humanizeNarration(sourceTransaction.description)}</div>
+              <div className="ftxn-n">{humanizeNarration(t.description)}</div>
             </div>
-            <div className="ftxn-a num">
-              {amount < 0 ? <span className="neg">{formatMoney(amount)}</span> : formatMoney(amount)}
-            </div>
+            <div className={t.debit > 0 ? "ftxn-a num neg" : "ftxn-a num"}>{formatMoney(signedAmount(t))}</div>
           </div>
         ) : null}
 
-        {item.evidenceRequired.length > 0 ? (
-          <div className="flag-ev">
-            <FileText aria-hidden="true" />
-            <span>
-              <b>Evidence needed:</b> {item.evidenceRequired.join(", ")}.
-            </span>
-          </div>
-        ) : null}
+        <div className="flag-ev">
+          <FileText aria-hidden="true" />
+          <span><b>Evidence needed:</b> {rule.evidence.join(", ")}.</span>
+        </div>
 
         <div className="flag-actions">
-          {onDecisionChange ? (
-            <div className="verdict-actions" role="group" aria-label={`Decision for ${item.title}`}>
-              {DECISION_ACTIONS.map((decision) => {
-                const selected = item.userDecision === decision.value;
-                return (
-                  <button
-                    key={decision.value}
-                    type="button"
-                    className={[
-                      "sbtn",
-                      decision.value === "rejected" ? "reject" : "",
-                      selected ? `selected-${decision.value}` : ""
-                    ]
-                      .filter(Boolean)
-                      .join(" ")}
-                    aria-pressed={selected}
-                    onClick={() =>
-                      onDecisionChange(item.id, selected ? "pending" : decision.value)
-                    }
-                  >
-                    {decision.value === "accepted" ? (
-                      <Check size={14} strokeWidth={2.6} aria-hidden="true" />
-                    ) : null}
-                    {decision.label}
-                  </button>
-                );
-              })}
-            </div>
-          ) : null}
+          <div className="verdict-actions" role="group" aria-label={`Decision for ${rule.title}`}>
+            {DECISIONS.map(({ decision, label, className, icon }) => {
+              const selected = flag.decision === decision;
+              return (
+                <button key={decision} type="button" className={clsx(className, selected && `selected-${decision}`)} aria-pressed={selected} onClick={() => { onDecide(flag.id, selected ? "pending" : decision); }}>
+                  {icon}
+                  {label}
+                </button>
+              );
+            })}
+          </div>
           <div className="spacer" />
-          {sourceTransaction && onFocusTransaction ? (
-            <button
-              type="button"
-              className="flink"
-              onClick={() => onFocusTransaction(sourceTransaction.id, item.id)}
-            >
+          {t ? (
+            <button type="button" className="flink" onClick={() => { onFocus(t.id); }}>
               Open transaction
               <ArrowRight aria-hidden="true" />
             </button>
           ) : null}
         </div>
       </div>
-
       <div className="flag-rule" />
-      <WhyFlagged item={item} />
+      <WhyFlagged flag={flag} transaction={t} />
     </article>
   );
 });
 
-function WhyFlagged({ item }: { item: TaxSuggestion }) {
+function WhyFlagged({ flag, transaction: t }: { flag: Flag; transaction: Transaction | undefined }) {
   const [open, setOpen] = useState(false);
   const panelId = useId();
-  const confidencePct = Math.round(item.confidence * 100);
-
+  const confidence = Math.round(flag.confidence * 100);
   return (
     <div className="disc">
-      <button
-        type="button"
-        className="disc-t"
-        aria-expanded={open}
-        aria-controls={panelId}
-        onClick={() => setOpen((value) => !value)}
-      >
-        <span className="chev">
-          <ChevronRight aria-hidden="true" />
-        </span>
+      <button type="button" className="disc-t" aria-expanded={open} aria-controls={panelId} onClick={() => { setOpen(!open); }}>
+        <span className="chev"><ChevronRight aria-hidden="true" /></span>
         Why we flagged this
       </button>
       <div id={panelId} className={open ? "disc-panel open" : "disc-panel"}>
@@ -316,33 +143,25 @@ function WhyFlagged({ item }: { item: TaxSuggestion }) {
             <div className="metrics">
               <div className="metric">
                 <div className="m-label">Impact</div>
-                <div className="m-value num">{formatMoney(item.estimatedTaxImpact.amount)}</div>
-                <div className="m-note">{item.estimatedTaxImpact.basis}</div>
+                <div className="m-value num">{formatMoney(flag.impact)}</div>
+                <div className="m-note">{RULES[flag.ruleId].impactBasis}</div>
               </div>
               <div className="metric hl">
                 <div className="m-label">Confidence</div>
-                <div className="m-value num">{confidencePct}%</div>
-                <div className="conf-bar">
-                  <div className="conf-fill" style={{ ["--conf" as string]: `${confidencePct / 100}` }} />
-                </div>
+                <div className="m-value num">{confidence}%</div>
+                <div className="conf-bar"><div className="conf-fill" style={{ transform: `scaleX(${open ? flag.confidence : 0})` }} /></div>
               </div>
               <div className="metric">
                 <div className="m-label">Rule ID</div>
-                <div className="ruleid">{item.ruleId}</div>
+                <div className="ruleid">{flag.ruleId}</div>
               </div>
             </div>
-            {item.sourceFacts.length > 0 ? (
+            {t ? (
               <dl className="meta">
-                {item.sourceFacts.map((fact, index) => (
-                  <div className="meta-row" key={`${fact.field}-${index}`}>
-                    <dt className="meta-k">{fact.field}</dt>
-                    <dd className="meta-v" style={{ margin: 0 }}>
-                      {fact.field === "evidenceStatus" ? (
-                        <span className="vpill">{String(fact.value)}</span>
-                      ) : (
-                        String(fact.value)
-                      )}
-                    </dd>
+                {([["Date", t.date], ["Category", CATEGORY_LABELS[t.category]], ["Evidence", EVIDENCE_LABELS[t.evidence]], ["Account", t.sourceAccount]] as const).map(([label, value]) => (
+                  <div className="meta-row" key={label}>
+                    <dt className="meta-k">{label}</dt>
+                    <dd className="meta-v">{value}</dd>
                   </div>
                 ))}
               </dl>
@@ -352,22 +171,4 @@ function WhyFlagged({ item }: { item: TaxSuggestion }) {
       </div>
     </div>
   );
-}
-
-function findSourceTransaction(
-  item: TaxSuggestion,
-  transactionById: ReadonlyMap<string, Transaction>
-): Transaction | undefined {
-  for (const fact of item.sourceFacts) {
-    if (!fact.transactionId) {
-      continue;
-    }
-
-    const transaction = transactionById.get(fact.transactionId);
-    if (transaction) {
-      return transaction;
-    }
-  }
-
-  return undefined;
 }

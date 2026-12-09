@@ -1,111 +1,81 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import type { Workspace } from "@/domain/model";
+import { browserWorkspace } from "@/lib/storage";
 import { WorkspaceSaver, type SaveStatus } from "@/lib/workspace-saver";
-import { clearWorkspace, loadWorkspace, saveWorkspace, type SavedWorkspace } from "@/lib/workspace-storage";
 
-const SAVE_DELAY_MS = 400;
-const SAVE_MAX_WAIT_MS = 2000;
-
-export type PersistenceState = { kind: "hydrating" } | { kind: "ready"; save: SaveStatus };
+export type Persistence = { kind: "restoring" } | { kind: "ready"; save: SaveStatus };
 
 /**
  * Restores the saved workspace once, then keeps storage in step with
- * `snapshot` (null = nothing worth keeping, so the saved copy is removed).
- * Nothing is written until the restore finishes: writing earlier would
- * clear the saved copy before it had been read.
+ * `snapshot` (null removes the saved copy). Nothing is written until the
+ * restore finishes: writing earlier would wipe the copy before it was read.
  */
-export function useWorkspacePersistence(
-  snapshot: SavedWorkspace | null,
-  onRestore: (workspace: SavedWorkspace) => void
-): PersistenceState {
-  const [state, setState] = useState<PersistenceState>({ kind: "hydrating" });
-  const saverRef = useRef<WorkspaceSaver<SavedWorkspace | null> | null>(null);
-  const onRestoreRef = useRef(onRestore);
+export function useWorkspacePersistence(snapshot: Workspace | null, onRestore: (workspace: Workspace) => void): Persistence {
+  const [state, setState] = useState<Persistence>({ kind: "restoring" });
+  const saver = useRef<WorkspaceSaver<Workspace | null> | null>(null);
+  const restore = useRef(onRestore);
   // The first snapshot after restoring is the restored data itself — already saved.
-  const baselineSnapshotRef = useRef<{ snapshot: SavedWorkspace | null } | null>(null);
+  const lastSeen = useRef<{ snapshot: Workspace | null } | null>(null);
 
   useEffect(() => {
-    onRestoreRef.current = onRestore;
+    restore.current = onRestore;
   });
 
   useEffect(() => {
-    let cancelled = false;
-    const saver = new WorkspaceSaver<SavedWorkspace | null>({
-      write: (next) => (next ? saveWorkspace(next) : clearWorkspace()),
+    let live = true;
+    const current = new WorkspaceSaver<Workspace | null>({
+      write: (next) => browserWorkspace.save(next),
       onStatusChange: (save) => {
-        if (!cancelled) {
-          setState({ kind: "ready", save });
-        }
+        if (live) setState({ kind: "ready", save });
       },
-      delayMs: SAVE_DELAY_MS,
-      maxWaitMs: SAVE_MAX_WAIT_MS
+      delayMs: 400,
+      maxWaitMs: 2000
     });
-    saverRef.current = saver;
+    saver.current = current;
 
-    loadWorkspace()
+    void browserWorkspace
+      .load()
       .catch((error: unknown) => {
         console.error("Couldn’t restore the saved workspace:", error);
         return null;
       })
       .then((workspace) => {
-        if (cancelled) {
-          return;
-        }
-
-        if (workspace) {
-          onRestoreRef.current(workspace);
-        }
+        if (!live) return;
+        if (workspace) restore.current(workspace);
         setState({ kind: "ready", save: "saved" });
       });
 
     // Closing the tab inside the debounce window would drop the last edit:
     // write now, and ask the browser to hold the tab while anything is unsaved.
-    const flushNow = () => void saver.flush();
+    const flush = () => void current.flush();
     const flushWhenHidden = () => {
-      if (document.visibilityState === "hidden") {
-        flushNow();
-      }
+      if (document.visibilityState === "hidden") flush();
     };
     const warnIfUnsaved = (event: BeforeUnloadEvent) => {
-      if (saver.currentStatus !== "saved") {
-        flushNow();
-        event.preventDefault();
-        event.returnValue = "";
-      }
+      if (current.currentStatus === "saved") return;
+      flush();
+      event.preventDefault();
     };
-
-    window.addEventListener("pagehide", flushNow);
+    window.addEventListener("pagehide", flush);
     document.addEventListener("visibilitychange", flushWhenHidden);
     window.addEventListener("beforeunload", warnIfUnsaved);
-
     return () => {
-      cancelled = true;
-      window.removeEventListener("pagehide", flushNow);
+      live = false;
+      window.removeEventListener("pagehide", flush);
       document.removeEventListener("visibilitychange", flushWhenHidden);
       window.removeEventListener("beforeunload", warnIfUnsaved);
-      void saver.flush();
-      saver.dispose();
-      saverRef.current = null;
+      flush();
+      current.dispose();
     };
   }, []);
 
   useEffect(() => {
-    if (state.kind === "hydrating") {
-      return;
-    }
-
-    if (!baselineSnapshotRef.current) {
-      baselineSnapshotRef.current = { snapshot };
-      return;
-    }
-
-    if (baselineSnapshotRef.current.snapshot === snapshot) {
-      return;
-    }
-
-    baselineSnapshotRef.current = { snapshot };
-    saverRef.current?.schedule(snapshot);
+    if (state.kind === "restoring" || lastSeen.current?.snapshot === snapshot) return;
+    const first = lastSeen.current === null;
+    lastSeen.current = { snapshot };
+    if (!first) saver.current?.schedule(snapshot);
   }, [snapshot, state.kind]);
 
   return state;

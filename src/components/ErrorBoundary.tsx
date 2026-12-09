@@ -2,31 +2,19 @@
 
 import { Component, type ErrorInfo, type ReactNode } from "react";
 
-interface ErrorBoundaryProps {
-  fallback: ReactNode;
-  children: ReactNode;
-}
+/** A render throw inside degrades to `fallback` instead of taking down the page. */
+export class ErrorBoundary extends Component<{ fallback: ReactNode; children: ReactNode }, { failed: boolean }> {
+  override state = { failed: false };
 
-interface ErrorBoundaryState {
-  hasError: boolean;
-}
-
-/**
- * Minimal error boundary. Wrap complex, data-driven regions so a single render
- * throw degrades to a calm fallback instead of taking down the whole page.
- */
-export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
-  state: ErrorBoundaryState = { hasError: false };
-
-  static getDerivedStateFromError(): ErrorBoundaryState {
-    return { hasError: true };
+  static getDerivedStateFromError() {
+    return { failed: true };
   }
 
-  componentDidCatch(error: Error, info: ErrorInfo): void {
-    console.error("ReviewResults render failed:", error, info.componentStack);
+  override componentDidCatch(error: Error, info: ErrorInfo): void {
+    console.error("Render failed:", error, info.componentStack);
   }
 
-  render(): ReactNode {
-    return this.state.hasError ? this.props.fallback : this.props.children;
+  override render(): ReactNode {
+    return this.state.failed ? this.props.fallback : this.props.children;
   }
 }
